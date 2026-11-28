@@ -1,7 +1,6 @@
 --==============================================================
---  猫猫客户端助手  |  Highlight ESP · Hitbox · Item Watch · Aim Lock
---  打开 / 收起面板： RightShift
---  纯客户端运行，不涉及任何服务端逻辑
+--  猫猫客户端助手  |  ESP · Hitbox · Item Watch · Aim Lock
+--  RightShift 展开 / 收起面板
 --==============================================================
 
 local Players             = game:GetService("Players")
@@ -21,9 +20,7 @@ end
 --===================== GUI 容器 =====================
 local function guiParent()
 	local ok, hid = pcall(function()
-		if typeof(gethui) == "function" then
-			return gethui()
-		end
+		if typeof(gethui) == "function" then return gethui() end
 		return nil
 	end)
 	if ok and hid then return hid end
@@ -79,13 +76,20 @@ local Config = {
 	Predict      = false,
 	PredictAlly  = false,
 	PredictTime  = 0.30,
-	ItemWatch    = true,
+	Optimize     = true,
+	MaxDist      = 280,
 	FOVEnable    = true,
 	FOVValue     = 85,
 	LockOn       = true,
 	AutoF        = true,
 	SavedIds     = {},
-	CustomAllyCheck = nil, -- function(plr) return true/false end
+	CustomAllyCheck = nil,
+}
+
+local ATTR_NAMES = {
+	"ItemId", "ItemID", "ID", "Id",
+	"WeaponId", "WeaponID", "ToolId", "ToolID",
+	"ItemType", "Type", "EquippedTool", "CurrentItem", "CurrentTool",
 }
 
 --===================== 存档 =====================
@@ -122,15 +126,20 @@ local function newInst(class, props, parent)
 	for k, v in pairs(props or {}) do
 		inst[k] = v
 	end
-	if parent then
-		inst.Parent = parent
-	end
+	if parent then inst.Parent = parent end
 	return inst
 end
 
 local function corner(inst, r)
 	local c = Instance.new("UICorner")
 	c.CornerRadius = UDim.new(0, r or 12)
+	c.Parent = inst
+	return c
+end
+
+local function circle(inst)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(1, 0)
 	c.Parent = inst
 	return c
 end
@@ -170,11 +179,12 @@ local function newRaycastParams()
 end
 
 --===================== 前置变量 =====================
-local itemLabel   = nil
-local heldIdCache = nil
-local heldIdTimer = 0
+local itemLabel    = nil
+local heldKeys     = nil
+local heldPrimary  = nil
+local heldTimer    = 0
 
---===================== 队友 / 敌人判定 =====================
+--===================== 队友判定 =====================
 local function isAlly(plr)
 	if plr == LP then return true end
 	if type(Config.CustomAllyCheck) == "function" then
@@ -196,48 +206,134 @@ local function isVisible(targetChar, part)
 	local origin = c.CFrame.Position
 	local params = newRaycastParams()
 	local filter = { targetChar }
-	if LP.Character then
-		table.insert(filter, LP.Character)
-	end
+	if LP.Character then table.insert(filter, LP.Character) end
 	params.FilterDescendantsInstances = filter
 	local hit = Workspace:Raycast(origin, part.Position - origin, params)
 	return hit == nil
 end
 
---===================== 手持物品 ID =====================
-local function getHeldToolId(char)
-	if not char then return nil end
+--===================== 物品候选：多键匹配 =====================
+local function getHeldKeys()
+	local keys = {}
+	local char = LP.Character
+	if not char then return keys, nil end
+
+	local function add(v)
+		if v ~= nil and tostring(v) ~= "" then
+			keys[tostring(v)] = true
+		end
+	end
 
 	local tool = char:FindFirstChildOfClass("Tool")
 	if tool then
-		for _, attr in ipairs({ "ItemId", "ID", "Id", "WeaponId" }) do
-			local ok, v = pcall(function() return tool:GetAttribute(attr) end)
-			if ok and v ~= nil then
-				return tostring(v)
-			end
+		add(tool.Name)
+		for _, a in ipairs(ATTR_NAMES) do
+			local ok, v = pcall(function() return tool:GetAttribute(a) end)
+			if ok then add(v) end
 		end
-		return tool.Name
-	end
-
-	local hum = char:FindFirstChildOfClass("Humanoid")
-	if hum then
-		for _, attr in ipairs({ "EquippedTool", "ToolId", "WeaponId", "ItemId" }) do
-			local ok, v = pcall(function() return hum:GetAttribute(attr) end)
-			if ok and v ~= nil then
-				return tostring(v)
+		local n = 0
+		for _, d in ipairs(tool:GetDescendants()) do
+			if d:IsA("ValueBase") then
+				n = n + 1
+				if n <= 40 then add(d.Value) end
 			end
 		end
 	end
 
-	for _, inst in ipairs(char:GetChildren()) do
-		for _, attr in ipairs({ "ItemId", "WeaponId", "ID" }) do
-			local ok, v = pcall(function() return inst:GetAttribute(attr) end)
-			if ok and v ~= nil then
-				return tostring(v)
+	for _, holder in ipairs({ char, LP, char:FindFirstChildOfClass("Humanoid") }) do
+		if holder then
+			for _, a in ipairs(ATTR_NAMES) do
+				local ok, v = pcall(function() return holder:GetAttribute(a) end)
+				if ok then add(v) end
 			end
 		end
 	end
-	return nil
+
+	for _, d in ipairs(char:GetChildren()) do
+		if d:IsA("Model") and d:FindFirstChild("Handle") then
+			add(d.Name)
+		end
+	end
+
+	return keys, tool and tool.Name or nil
+end
+
+local function heldMatched()
+	if not heldKeys then return false end
+	for k in pairs(heldKeys) do
+		if Config.SavedIds[k] == true then
+			return true
+		end
+	end
+	return false
+end
+
+--===================== 物品全量扫描（搜索按钮用） =====================
+local function scanItems()
+	local out, seen = {}, {}
+
+	local function push(label, id, group)
+		if id == nil then return end
+		local s = tostring(id)
+		if s == "" or seen[s] then return end
+		seen[s] = true
+		table.insert(out, { label = label, id = s, group = group })
+	end
+
+	local char = LP.Character
+	if not char then return out end
+
+	local tool = char:FindFirstChildOfClass("Tool")
+	if tool then
+		push("手持名称 · " .. tool.Name, tool.Name, "手持")
+		push("手持类名 · " .. tool.ClassName, tool.ClassName, "手持")
+		for _, a in ipairs(ATTR_NAMES) do
+			local ok, v = pcall(function() return tool:GetAttribute(a) end)
+			if ok and v ~= nil then
+				push("Tool 属性 · " .. a, v, "属性")
+			end
+		end
+		local n = 0
+		for _, d in ipairs(tool:GetDescendants()) do
+			if d:IsA("ValueBase") then
+				n = n + 1
+				if n <= 40 then
+					push(d.Name .. " · " .. d.ClassName, d.Value, "子项")
+				end
+			end
+		end
+	end
+
+	for _, holder in ipairs({ char, LP, char:FindFirstChildOfClass("Humanoid") }) do
+		if holder then
+			for _, a in ipairs(ATTR_NAMES) do
+				local ok, v = pcall(function() return holder:GetAttribute(a) end)
+				if ok and v ~= nil then
+					push(holder.Name .. " 属性 · " .. a, v, "属性")
+				end
+			end
+		end
+	end
+
+	for _, d in ipairs(char:GetChildren()) do
+		if d:IsA("Model") and d:FindFirstChild("Handle") then
+			push("手持模型 · " .. d.Name, d.Name, "模型")
+		end
+	end
+
+	local bp = LP:FindFirstChildOfClass("Backpack")
+	if bp then
+		for _, d in ipairs(bp:GetChildren()) do
+			if d:IsA("Tool") then
+				push("背包 · " .. d.Name, d.Name, "背包")
+			end
+		end
+	end
+
+	table.sort(out, function(a, b)
+		return a.label < b.label
+	end)
+	return out
 end
 
 --===================== 玩家追踪 =====================
@@ -280,6 +376,8 @@ local function onCharacter(plr, char)
 	end
 	clearBoxes(t)
 	t.char = char
+	t.vis = nil
+	t.visAt = nil
 
 	if plr == LP then return end
 
@@ -320,9 +418,7 @@ local function onCharacter(plr, char)
 			b.ZIndex = 5
 			b.Parent = AdornHolder
 			table.insert(t.boxes, b)
-			if not t.dmgbox then
-				t.dmgbox = b
-			end
+			if not t.dmgbox then t.dmgbox = b end
 		end
 	end
 end
@@ -338,9 +434,12 @@ local function hookPlayer(plr)
 	end)
 	plr.CharacterRemoving:Connect(function()
 		local t = Track[plr]
-		if t and t.highlight then
-			t.highlight:Destroy()
-			t.highlight = nil
+		if t then
+			t.char = nil
+			if t.highlight then
+				t.highlight:Destroy()
+				t.highlight = nil
+			end
 		end
 	end)
 end
@@ -353,10 +452,10 @@ Players.PlayerRemoving:Connect(clearPlayer)
 
 --===================== 窗口尺寸 =====================
 local vp = (cam() and cam().ViewportSize) or Vector2.new(1280, 720)
-local WIN_W = math.clamp(math.floor(vp.X - 80), 340, 520)
-local WIN_H = math.clamp(math.floor(vp.Y - 120), 260, 360)
+local WIN_W = math.clamp(math.floor(vp.X - 80), 360, 540)
+local WIN_H = math.clamp(math.floor(vp.Y - 120), 280, 380)
 
---===================== 预判点覆盖层 =====================
+--===================== 预判覆盖层 =====================
 local Overlay = newInst("Frame", {
 	Name = "MeowOverlay",
 	Size = UDim2.fromScale(1, 1),
@@ -395,7 +494,7 @@ local function dotBtn(x, color)
 		BorderSizePixel = 0,
 		ZIndex = 12,
 	}, TitleBar)
-	corner(b, 6)
+	circle(b)
 	return newInst("TextButton", {
 		Size = UDim2.fromScale(1, 1),
 		BackgroundTransparency = 1,
@@ -437,12 +536,10 @@ local Sidebar = newInst("Frame", {
 	BorderSizePixel = 0,
 	ZIndex = 11,
 }, Body)
-
 newInst("UIListLayout", {
 	Padding = UDim.new(0, 4),
 	SortOrder = Enum.SortOrder.LayoutOrder,
 }, Sidebar)
-
 pad(Sidebar, 6, 8)
 
 local Content = newInst("Frame", {
@@ -451,6 +548,7 @@ local Content = newInst("Frame", {
 	Position = UDim2.fromOffset(132, 0),
 	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
+	ClipsDescendants = true,
 	ZIndex = 11,
 }, Body)
 
@@ -521,7 +619,7 @@ local function makeToggle(parent, text, get, set, order)
 		BorderSizePixel = 0,
 		ZIndex = 14,
 	}, track)
-	corner(knob, 11)
+	circle(knob)
 
 	local btn = newInst("TextButton", {
 		Size = UDim2.fromScale(1, 1),
@@ -533,22 +631,14 @@ local function makeToggle(parent, text, get, set, order)
 	local state = get()
 
 	local function render(anim)
-		if state then
-			if anim then
-				TweenService:Create(track, TweenInfo.new(0.16), { BackgroundColor3 = C.accent }):Play()
-				TweenService:Create(knob, TweenInfo.new(0.16, Enum.EasingStyle.Quad), { Position = UDim2.fromOffset(20, 2) }):Play()
-			else
-				track.BackgroundColor3 = C.accent
-				knob.Position = UDim2.fromOffset(20, 2)
-			end
+		local targetColor = state and C.accent or C.deep
+		local targetPos = state and UDim2.fromOffset(20, 2) or UDim2.fromOffset(2, 2)
+		if anim then
+			TweenService:Create(track, TweenInfo.new(0.16), { BackgroundColor3 = targetColor }):Play()
+			TweenService:Create(knob, TweenInfo.new(0.16, Enum.EasingStyle.Quad), { Position = targetPos }):Play()
 		else
-			if anim then
-				TweenService:Create(track, TweenInfo.new(0.16), { BackgroundColor3 = C.deep }):Play()
-				TweenService:Create(knob, TweenInfo.new(0.16, Enum.EasingStyle.Quad), { Position = UDim2.fromOffset(2, 2) }):Play()
-			else
-				track.BackgroundColor3 = C.deep
-				knob.Position = UDim2.fromOffset(2, 2)
-			end
+			track.BackgroundColor3 = targetColor
+			knob.Position = targetPos
 		end
 	end
 
@@ -594,43 +684,34 @@ local function pageTitle(parent, text, order)
 	}, parent)
 end
 
+local function hint(parent, text, height, order)
+	return newInst("TextLabel", {
+		Size = UDim2.new(1, 0, 0, height or 40),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+		TextColor3 = C.sub,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextWrapped = true,
+		Text = text,
+		LayoutOrder = order or 9,
+		ZIndex = 12,
+	}, parent)
+end
+
 --===================== 页面 1：描边透视 =====================
 local pageESP = makePage()
 pageTitle(pageESP, "描边透视", 0)
 makeToggle(pageESP, "启用描边透视", function() return Config.ESP end, function(v) Config.ESP = v end, 1)
 makeToggle(pageESP, "同时描边队友", function() return Config.ESPAlly end, function(v) Config.ESPAlly = v end, 2)
-
-newInst("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 46),
-	BackgroundTransparency = 1,
-	Font = Enum.Font.Gotham,
-	TextSize = 11,
-	TextColor3 = C.sub,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	TextWrapped = true,
-	Text = "敌人 · 墙后绿色 / 出墙红色\n队友 · 墙后灰色 / 出墙白色",
-	LayoutOrder = 3,
-	ZIndex = 12,
-}, pageESP)
+hint(pageESP, "敌人 · 墙后绿色 / 出墙红色\n队友 · 墙后灰色 / 出墙白色", 46, 3)
 
 --===================== 页面 2：碰撞箱 =====================
 local pageBox = makePage()
 pageTitle(pageBox, "碰撞箱", 0)
 makeToggle(pageBox, "受击碰撞箱显示", function() return Config.Hitbox end, function(v) Config.Hitbox = v end, 1)
 makeToggle(pageBox, "伤害箱显示", function() return Config.DamageBox end, function(v) Config.DamageBox = v end, 2)
-
-newInst("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 40),
-	BackgroundTransparency = 1,
-	Font = Enum.Font.Gotham,
-	TextSize = 11,
-	TextColor3 = C.sub,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	TextWrapped = true,
-	Text = "橙色 = 受击判定主体\n红色 = 伤害部位（头 / 躯干）",
-	LayoutOrder = 3,
-	ZIndex = 12,
-}, pageBox)
+hint(pageBox, "橙色 = 受击判定主体\n红色 = 伤害部位（头 / 躯干）", 40, 3)
 
 --===================== 页面 3：物品 =====================
 local pageItem = makePage()
@@ -650,9 +731,10 @@ itemLabel = newInst("TextLabel", {
 	Position = UDim2.fromOffset(12, 0),
 	BackgroundTransparency = 1,
 	Font = Enum.Font.GothamMedium,
-	TextSize = 13,
+	TextSize = 12,
 	TextColor3 = C.sub,
 	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
 	Text = "当前手持：无",
 	ZIndex = 13,
 }, curCard)
@@ -666,7 +748,6 @@ local recordBtn = newInst("TextButton", {
 	TextSize = 12,
 	TextColor3 = Color3.fromRGB(255, 255, 255),
 	Text = "记录",
-	AutoButtonColor = true,
 	ZIndex = 13,
 }, curCard)
 corner(recordBtn, 8)
@@ -685,7 +766,7 @@ local idInput = newInst("TextBox", {
 	Font = Enum.Font.Gotham,
 	TextSize = 12,
 	TextColor3 = C.text,
-	PlaceholderText = "手动输入物品 ID",
+	PlaceholderText = "手动输入名称 / ID",
 	PlaceholderColor3 = C.sub,
 	TextXAlignment = Enum.TextXAlignment.Left,
 	Text = "",
@@ -708,15 +789,28 @@ local addBtn = newInst("TextButton", {
 }, addRow)
 corner(addBtn, 8)
 
+local searchBtn = newInst("TextButton", {
+	Size = UDim2.new(1, 0, 0, 34),
+	BackgroundColor3 = C.deep,
+	BorderSizePixel = 0,
+	Font = Enum.Font.GothamBold,
+	TextSize = 12,
+	TextColor3 = C.text,
+	Text = "🔍  搜索物品（扫描当前手持候选）",
+	LayoutOrder = 3,
+	ZIndex = 12,
+}, pageItem)
+corner(searchBtn, 8)
+
 local idList = newInst("ScrollingFrame", {
-	Size = UDim2.new(1, 0, 1, -150),
+	Size = UDim2.new(1, 0, 1, -186),
 	BackgroundColor3 = C.card,
 	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
 	ScrollBarThickness = 3,
 	ScrollBarImageColor3 = C.deep,
 	CanvasSize = UDim2.fromOffset(0, 0),
-	LayoutOrder = 3,
+	LayoutOrder = 4,
 	ZIndex = 12,
 }, pageItem)
 
@@ -725,70 +819,77 @@ newInst("UIListLayout", {
 	SortOrder = Enum.SortOrder.LayoutOrder,
 }, idList)
 
-local function refreshIdList()
-	for _, obj in ipairs(idList:GetChildren()) do
-		if obj:IsA("Frame") then
-			obj:Destroy()
-		end
-	end
+local function makeIdRow(id, order)
+	local row = newInst("Frame", {
+		Size = UDim2.new(1, -6, 0, 32),
+		BackgroundColor3 = C.card,
+		BorderSizePixel = 0,
+		LayoutOrder = order,
+		ZIndex = 13,
+	}, idList)
+	corner(row, 8)
 
+	newInst("TextLabel", {
+		Size = UDim2.new(1, -44, 1, 0),
+		Position = UDim2.fromOffset(10, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		TextColor3 = C.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Text = tostring(id),
+		ZIndex = 14,
+	}, row)
+
+	local del = newInst("TextButton", {
+		Size = UDim2.fromOffset(26, 26),
+		Position = UDim2.new(1, -32, 0.5, -13),
+		BackgroundColor3 = Color3.fromRGB(70, 32, 32),
+		BorderSizePixel = 0,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		TextColor3 = C.red,
+		Text = "✕",
+		ZIndex = 15,
+	}, row)
+	corner(del, 8)
+
+	del.MouseButton1Click:Connect(function()
+		Config.SavedIds[id] = nil
+		saveIds()
+		refreshIdList()
+		setStatus("已删除 " .. tostring(id))
+	end)
+end
+
+function refreshIdList()
+	for _, obj in ipairs(idList:GetChildren()) do
+		if obj:IsA("Frame") then obj:Destroy() end
+	end
 	local i = 0
 	for id in pairs(Config.SavedIds) do
 		i = i + 1
-		local row = newInst("Frame", {
-			Size = UDim2.new(1, -6, 0, 32),
-			BackgroundColor3 = C.card,
-			BorderSizePixel = 0,
-			LayoutOrder = i,
-			ZIndex = 13,
-		}, idList)
-		corner(row, 8)
-
-		newInst("TextLabel", {
-			Size = UDim2.new(1, -44, 1, 0),
-			Position = UDim2.fromOffset(10, 0),
-			BackgroundTransparency = 1,
-			Font = Enum.Font.Gotham,
-			TextSize = 12,
-			TextColor3 = C.text,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			Text = tostring(id),
-			ZIndex = 14,
-		}, row)
-
-		local del = newInst("TextButton", {
-			Size = UDim2.fromOffset(26, 26),
-			Position = UDim2.new(1, -32, 0.5, -13),
-			BackgroundColor3 = Color3.fromRGB(70, 32, 32),
-			BorderSizePixel = 0,
-			Font = Enum.Font.GothamBold,
-			TextSize = 14,
-			TextColor3 = C.red,
-			Text = "✕",
-			ZIndex = 15,
-		}, row)
-		corner(del, 8)
-
-		del.MouseButton1Click:Connect(function()
-			Config.SavedIds[id] = nil
-			saveIds()
-			refreshIdList()
-			setStatus("已删除 " .. tostring(id))
-		end)
+		makeIdRow(id, i)
 	end
-
 	idList.CanvasSize = UDim2.fromOffset(0, math.max(i * 36, 1))
 end
 
 recordBtn.MouseButton1Click:Connect(function()
-	if not heldIdCache then
-		setStatus("未检测到手持物品")
+	if not heldKeys or next(heldKeys) == nil then
+		setStatus("未检测到手持物品，试试搜索物品")
 		return
 	end
-	Config.SavedIds[heldIdCache] = true
+	local added = 0
+	for k in pairs(heldKeys) do
+		if not Config.SavedIds[k] then
+			Config.SavedIds[k] = true
+			added = added + 1
+		end
+	end
 	saveIds()
 	refreshIdList()
-	setStatus("已记录 " .. heldIdCache)
+	setStatus(added > 0 and ("已记录 " .. added .. " 个候选键") or "当前手持已全部记录")
 end)
 
 addBtn.MouseButton1Click:Connect(function()
@@ -803,6 +904,161 @@ addBtn.MouseButton1Click:Connect(function()
 end)
 
 refreshIdList()
+
+--===================== 搜索面板 =====================
+local SearchPanel = newInst("Frame", {
+	Name = "SearchPanel",
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = C.bg,
+	BackgroundTransparency = 0.02,
+	BorderSizePixel = 0,
+	Visible = false,
+	ZIndex = 30,
+}, Content)
+
+local spHeader = newInst("Frame", {
+	Size = UDim2.new(1, 0, 0, 40),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ZIndex = 31,
+}, SearchPanel)
+
+newInst("TextLabel", {
+	Size = UDim2.new(1, -50, 1, 0),
+	Position = UDim2.fromOffset(14, 0),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBold,
+	TextSize = 13,
+	TextColor3 = C.text,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "搜索结果 · 点击添加",
+	ZIndex = 32,
+}, spHeader)
+
+local closeSearch = newInst("TextButton", {
+	Size = UDim2.fromOffset(30, 30),
+	Position = UDim2.new(1, -40, 0.5, -15),
+	BackgroundColor3 = C.deep,
+	BorderSizePixel = 0,
+	Font = Enum.Font.GothamBold,
+	TextSize = 14,
+	TextColor3 = C.text,
+	Text = "✕",
+	ZIndex = 32,
+}, spHeader)
+corner(closeSearch, 8)
+
+local filterBox = newInst("TextBox", {
+	Size = UDim2.new(1, -28, 0, 32),
+	Position = UDim2.fromOffset(14, 46),
+	BackgroundColor3 = C.card,
+	BorderSizePixel = 0,
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextColor3 = C.text,
+	PlaceholderText = "过滤关键字",
+	PlaceholderColor3 = C.sub,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "",
+	ClearTextOnFocus = false,
+	ZIndex = 32,
+}, SearchPanel)
+corner(filterBox, 8)
+pad(filterBox, 10, 0)
+
+local searchList = newInst("ScrollingFrame", {
+	Size = UDim2.new(1, -28, 1, -92),
+	Position = UDim2.fromOffset(14, 84),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 3,
+	ScrollBarImageColor3 = C.deep,
+	CanvasSize = UDim2.fromOffset(0, 0),
+	ZIndex = 31,
+}, SearchPanel)
+newInst("UIListLayout", {
+	Padding = UDim.new(0, 4),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, searchList)
+
+local scanCache = {}
+
+local function refreshSearch()
+	for _, obj in ipairs(searchList:GetChildren()) do
+		if obj:IsA("Frame") then obj:Destroy() end
+	end
+
+	local ft = string.lower(filterBox.Text or "")
+	local n = 0
+
+	for _, item in ipairs(scanCache) do
+		local hay = string.lower(item.label .. " " .. item.id)
+		if ft == "" or string.find(hay, ft, 1, true) then
+			n = n + 1
+			local row = newInst("TextButton", {
+				Size = UDim2.new(1, -6, 0, 38),
+				BackgroundColor3 = C.card,
+				BorderSizePixel = 0,
+				AutoButtonColor = true,
+				Font = Enum.Font.Gotham,
+				TextSize = 11,
+				TextColor3 = C.text,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				Text = "  [" .. item.group .. "]  " .. item.label .. "   →   " .. item.id,
+				LayoutOrder = n,
+				ZIndex = 32,
+			}, searchList)
+			corner(row, 8)
+
+			local saved = Config.SavedIds[item.id] == true
+			if saved then
+				row.BackgroundColor3 = Color3.fromRGB(30, 60, 40)
+			end
+
+			row.MouseButton1Click:Connect(function()
+				Config.SavedIds[item.id] = true
+				saveIds()
+				refreshIdList()
+				row.BackgroundColor3 = Color3.fromRGB(30, 60, 40)
+				setStatus("已记录 " .. item.id)
+			end)
+		end
+	end
+
+	if n == 0 then
+		local empty = newInst("TextLabel", {
+			Size = UDim2.new(1, -6, 0, 40),
+			BackgroundTransparency = 1,
+			Font = Enum.Font.Gotham,
+			TextSize = 12,
+			TextColor3 = C.sub,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Text = "  没有匹配项，手持物品后重新扫描",
+			LayoutOrder = 1,
+			ZIndex = 32,
+		}, searchList)
+		n = 1
+	end
+
+	searchList.CanvasSize = UDim2.fromOffset(0, math.max(n * 42, 1))
+end
+
+searchBtn.MouseButton1Click:Connect(function()
+	scanCache = scanItems()
+	filterBox.Text = ""
+	refreshSearch()
+	SearchPanel.Visible = true
+	setStatus("扫描到 " .. #scanCache .. " 个候选")
+end)
+
+closeSearch.MouseButton1Click:Connect(function()
+	SearchPanel.Visible = false
+end)
+
+filterBox:GetPropertyChangedSignal("Text"):Connect(function()
+	refreshSearch()
+end)
 
 --===================== 页面 4：预判 =====================
 local pagePred = makePage()
@@ -852,18 +1108,7 @@ end
 stepBtn("-", -88, -0.05)
 stepBtn("+", -48, 0.05)
 
-newInst("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 40),
-	BackgroundTransparency = 1,
-	Font = Enum.Font.Gotham,
-	TextSize = 11,
-	TextColor3 = C.sub,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	TextWrapped = true,
-	Text = "橙色点 = 敌人下一步位置（旁附速度 m/s）\n青绿点 = 队友下一步位置",
-	LayoutOrder = 4,
-	ZIndex = 12,
-}, pagePred)
+hint(pagePred, "橙色圆点 = 敌人下一步位置（旁附速度 m/s）\n青绿圆点 = 队友下一步位置", 40, 4)
 
 --===================== 页面 5：设置 =====================
 local pageSet = makePage()
@@ -871,19 +1116,8 @@ pageTitle(pageSet, "锁定与视野", 0)
 makeToggle(pageSet, "右键自动锁定视角", function() return Config.LockOn end, function(v) Config.LockOn = v end, 1)
 makeToggle(pageSet, "锁定后自动按 F", function() return Config.AutoF end, function(v) Config.AutoF = v end, 2)
 makeToggle(pageSet, "持记录物品时视距 85", function() return Config.FOVEnable end, function(v) Config.FOVEnable = v end, 3)
-
-newInst("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 60),
-	BackgroundTransparency = 1,
-	Font = Enum.Font.Gotham,
-	TextSize = 11,
-	TextColor3 = C.sub,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	TextWrapped = true,
-	Text = "手持已记录的物品 ID 时，自动把视距调成 85；\n按住鼠标右键可自动把视角锁定到最近的敌人，\n并自动发送一次 F 键。",
-	LayoutOrder = 4,
-	ZIndex = 12,
-}, pageSet)
+makeToggle(pageSet, "性能优化模式", function() return Config.Optimize end, function(v) Config.Optimize = v end, 4)
+hint(pageSet, "持有已记录物品时自动调视距到 85；\n右键锁定最近敌人并发送一次 F。\n性能优化：刷新降频 + 距离裁剪 + 视线缓存。", 60, 5)
 
 --===================== 标签 =====================
 local pages = {
@@ -1013,19 +1247,23 @@ powerBtn.MouseButton1Click:Connect(function()
 	setStatus(allOff and "全部功能已关闭" or "全部功能已开启")
 end)
 
---===================== 手持 ID 轮询 =====================
+--===================== 手持候选轮询 =====================
 RunService.Heartbeat:Connect(function(dt)
-	heldIdTimer = heldIdTimer + dt
-	if heldIdTimer < 0.2 then return end
-	heldIdTimer = 0
+	heldTimer = heldTimer + dt
+	if heldTimer < 0.25 then return end
+	heldTimer = 0
 
-	heldIdCache = getHeldToolId(LP.Character)
+	heldKeys, heldPrimary = getHeldKeys()
 
 	if itemLabel and itemLabel.Parent then
-		if heldIdCache then
-			local saved = Config.SavedIds[heldIdCache] == true
-			itemLabel.Text = "当前手持：" .. heldIdCache .. (saved and "  ✔已记录" or "")
-			itemLabel.TextColor3 = saved and C.green or C.text
+		local matched = heldMatched()
+		if heldPrimary then
+			itemLabel.Text = "当前手持：" .. heldPrimary .. (matched and "  ✔已记录" or "")
+			itemLabel.TextColor3 = matched and C.green or C.text
+		elseif heldKeys and next(heldKeys) ~= nil then
+			local first = next(heldKeys)
+			itemLabel.Text = "当前手持：" .. tostring(first) .. (matched and "  ✔已记录" or "")
+			itemLabel.TextColor3 = matched and C.green or C.text
 		else
 			itemLabel.Text = "当前手持：无"
 			itemLabel.TextColor3 = C.sub
@@ -1033,27 +1271,49 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 end)
 
---===================== 透视 / 碰撞箱 / 预判 主循环 =====================
+--===================== 视线缓存 =====================
+local function visibleCached(t, char, hrp)
+	local now = os.clock()
+	if t.visAt and (now - t.visAt) < 0.10 then
+		return t.vis
+	end
+	t.vis = isVisible(char, hrp)
+	t.visAt = now
+	return t.vis
+end
+
+--===================== 主循环 =====================
 local espAcc = 0
 
 RunService.Heartbeat:Connect(function(dt)
 	espAcc = espAcc + dt
-	if espAcc < 0.06 then return end
+	local interval = Config.Optimize and 0.12 or 0.06
+	if espAcc < interval then return end
 	espAcc = 0
 
 	local c = cam()
 	if not c then return end
+	local camPos = c.CFrame.Position
 
 	for plr, t in pairs(Track) do
+		-- ① 无条件先全部隐藏预判点，杜绝残影
+		if t.dot then t.dot.Visible = false end
+		if t.dotText then t.dotText.Visible = false end
+
 		local char = t.char
 		if char and char.Parent then
 			local hrp = char:FindFirstChild("HumanoidRootPart")
 			local hum = char:FindFirstChildOfClass("Humanoid")
 			local alive = hum ~= nil and hum.Health > 0
+			local dist = hrp and (hrp.Position - camPos).Magnitude or math.huge
+
+			-- ② 距离裁剪
+			local tooFar = Config.Optimize and dist > Config.MaxDist
+			local inRange = alive and not tooFar
 
 			-- 描边
 			if t.highlight then
-				if not Config.ESP or not alive then
+				if not Config.ESP or not inRange then
 					t.highlight.Enabled = false
 				else
 					local ally = isAlly(plr)
@@ -1061,7 +1321,25 @@ RunService.Heartbeat:Connect(function(dt)
 						t.highlight.Enabled = false
 					else
 						t.highlight.Enabled = true
-						local visible = hrp and isVisible(char, hrp) or false
+
+						-- ③ 屏幕外跳过射线，直接用缓存
+						local onScreen = false
+						if hrp then
+							local _, os_ = c:WorldToViewportPoint(hrp.Position)
+							onScreen = os_
+						end
+
+						local visible
+						if hrp then
+							if Config.Optimize and not onScreen and t.vis ~= nil then
+								visible = t.vis
+							else
+								visible = visibleCached(t, char, hrp)
+							end
+						else
+							visible = false
+						end
+
 						if ally then
 							t.highlight.FillColor = visible
 								and Color3.fromRGB(255, 255, 255)
@@ -1081,11 +1359,9 @@ RunService.Heartbeat:Connect(function(dt)
 
 			-- 受击碰撞箱
 			if t.hitbox then
-				if Config.Hitbox and alive then
+				if Config.Hitbox and inRange then
 					t.hitbox.Parent = AdornHolder
-					if hrp then
-						t.hitbox.Size = hrp.Size
-					end
+					if hrp then t.hitbox.Size = hrp.Size end
 				else
 					t.hitbox.Parent = nil
 				end
@@ -1094,75 +1370,75 @@ RunService.Heartbeat:Connect(function(dt)
 			-- 伤害箱
 			for _, b in ipairs(t.boxes) do
 				if string.sub(b.Name, 1, 4) == "Dmg_" then
-					if Config.DamageBox and alive then
-						b.Parent = AdornHolder
-					else
-						b.Parent = nil
-					end
+					b.Parent = (Config.DamageBox and inRange) and AdornHolder or nil
 				end
 			end
 
-			-- 预判点
-			local needDot = false
-			if Config.Predict and alive and hrp then
+			-- 预判点（统一在这里点亮）
+			if Config.Predict and inRange and hrp then
 				local ally = isAlly(plr)
-				needDot = (not ally) or Config.PredictAlly
-			end
+				local need = (not ally) or Config.PredictAlly
 
-			if needDot then
-				local v = hrp.AssemblyLinearVelocity
-				local hv = Vector3.new(v.X, 0, v.Z)
+				if need then
+					local v = hrp.AssemblyLinearVelocity
+					local hv = Vector3.new(v.X, 0, v.Z)
 
-				if hv.Magnitude > 2 then
-					local p = hrp.Position + hv * Config.PredictTime
-					local sp, onScreen = c:WorldToViewportPoint(p)
-					local ally = isAlly(plr)
+					if hv.Magnitude > 2 then
+						local p = hrp.Position + hv * Config.PredictTime
+						local sp, onScreen = c:WorldToViewportPoint(p)
 
-					if onScreen then
-						if not t.dot then
-							t.dot = newInst("Frame", {
-								Name = "PredDot",
-								Size = UDim2.fromOffset(10, 10),
-								BackgroundColor3 = Color3.fromRGB(255, 170, 0),
-								BackgroundTransparency = 0.1,
-								BorderSizePixel = 0,
-								ZIndex = 6,
-							}, Overlay)
-							corner(t.dot, 5)
-							stroke(t.dot, Color3.fromRGB(0, 0, 0), 1, 0.6)
+						if onScreen then
+							if not t.dot then
+								t.dot = newInst("Frame", {
+									Name = "PredDot",
+									Size = UDim2.fromOffset(12, 12),
+									BackgroundColor3 = Color3.fromRGB(255, 170, 0),
+									BackgroundTransparency = 0.15,
+									BorderSizePixel = 0,
+									Visible = false,
+									ZIndex = 6,
+								}, Overlay)
+								circle(t.dot)
+								stroke(t.dot, Color3.fromRGB(0, 0, 0), 1, 0.55)
 
-							t.dotText = newInst("TextLabel", {
-								Name = "PredText",
-								BackgroundTransparency = 1,
-								Size = UDim2.fromOffset(90, 14),
-								Font = Enum.Font.GothamBold,
-								TextSize = 11,
-								TextColor3 = Color3.fromRGB(255, 255, 255),
-								TextStrokeTransparency = 0.4,
-								Text = "",
-								ZIndex = 6,
-							}, Overlay)
+								t.dotText = newInst("TextLabel", {
+									Name = "PredText",
+									BackgroundTransparency = 1,
+									Size = UDim2.fromOffset(90, 14),
+									Font = Enum.Font.GothamBold,
+									TextSize = 11,
+									TextColor3 = Color3.fromRGB(255, 255, 255),
+									TextStrokeTransparency = 0.4,
+									Text = "",
+									Visible = false,
+									ZIndex = 6,
+								}, Overlay)
+							end
+
+							t.dot.Visible = true
+							t.dotText.Visible = true
+							t.dot.BackgroundColor3 = ally
+								and Color3.fromRGB(0, 255, 200)
+								or Color3.fromRGB(255, 170, 0)
+							t.dot.Position = UDim2.fromOffset(sp.X - 6, sp.Y - 6)
+							t.dotText.Position = UDim2.fromOffset(sp.X + 9, sp.Y - 7)
+							t.dotText.Text = string.format("%.0f", hv.Magnitude)
 						end
-
-						t.dot.Visible = true
-						t.dotText.Visible = true
-						t.dot.BackgroundColor3 = ally
-							and Color3.fromRGB(0, 255, 200)
-							or Color3.fromRGB(255, 170, 0)
-						t.dot.Position = UDim2.fromOffset(sp.X - 5, sp.Y - 5)
-						t.dotText.Position = UDim2.fromOffset(sp.X + 8, sp.Y - 7)
-						t.dotText.Text = string.format("%.0f", hv.Magnitude)
-					else
-						if t.dot then t.dot.Visible = false end
-						if t.dotText then t.dotText.Visible = false end
 					end
-				else
-					if t.dot then t.dot.Visible = false end
-					if t.dotText then t.dotText.Visible = false end
 				end
-			else
-				if t.dot then t.dot.Visible = false end
-				if t.dotText then t.dotText.Visible = false end
+			end
+		else
+			-- 角色不在：清干净该玩家的视觉残留
+			if t.highlight and t.highlight.Enabled then
+				t.highlight.Enabled = false
+			end
+			if t.hitbox and t.hitbox.Parent then
+				t.hitbox.Parent = nil
+			end
+			for _, b in ipairs(t.boxes) do
+				if string.sub(b.Name, 1, 4) == "Dmg_" and b.Parent then
+					b.Parent = nil
+				end
 			end
 		end
 	end
@@ -1175,9 +1451,7 @@ RunService.Heartbeat:Connect(function()
 	local c = cam()
 	if not c then return end
 
-	local should = Config.FOVEnable
-		and heldIdCache ~= nil
-		and Config.SavedIds[heldIdCache] == true
+	local should = Config.FOVEnable and heldMatched()
 
 	if should then
 		if not originalFOV then
@@ -1253,10 +1527,8 @@ local lockReady = false
 
 local function canLock()
 	if not Config.LockOn then return false end
-	if not Config.ItemWatch then return false end
-	if heldIdCache == nil then return false end
-	if Config.SavedIds[heldIdCache] ~= true then return false end
-	return true
+	if not heldKeys then return false end
+	return heldMatched()
 end
 
 UserInputService.InputBegan:Connect(function(input)

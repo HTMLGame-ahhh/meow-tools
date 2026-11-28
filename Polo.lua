@@ -1,7 +1,7 @@
 --==============================================================
 --  猫猫客户端助手  |  Highlight ESP · Hitbox · Item Watch · Aim Lock
 --  打开 / 收起面板： RightShift
---  全部客户端运行，不注入任何服务端逻辑
+--  纯客户端运行，不涉及任何服务端逻辑
 --==============================================================
 
 local Players             = game:GetService("Players")
@@ -16,6 +16,43 @@ local PG = LP:WaitForChild("PlayerGui")
 
 local function cam()
 	return Workspace.CurrentCamera
+end
+
+--===================== GUI 容器 =====================
+local function guiParent()
+	local ok, hid = pcall(function()
+		if typeof(gethui) == "function" then
+			return gethui()
+		end
+		return nil
+	end)
+	if ok and hid then return hid end
+	return PG
+end
+
+local GuiParent = guiParent()
+
+pcall(function()
+	local g = PG:FindFirstChild("MeowGui")
+	if g then g:Destroy() end
+end)
+pcall(function()
+	local g = GuiParent:FindFirstChild("MeowGui")
+	if g then g:Destroy() end
+end)
+
+local Screen = Instance.new("ScreenGui")
+Screen.Name = "MeowGui"
+Screen.ResetOnSpawn = false
+Screen.IgnoreGuiInset = true
+Screen.DisplayOrder = 999
+Screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+if not pcall(function() Screen.Parent = GuiParent end) then
+	Screen.Parent = PG
+end
+if not Screen.Parent then
+	Screen.Parent = PG
 end
 
 --===================== 配色 =====================
@@ -48,7 +85,7 @@ local Config = {
 	LockOn       = true,
 	AutoF        = true,
 	SavedIds     = {},
-	CustomAllyCheck = nil, -- 可自定义： function(plr) return true/false end
+	CustomAllyCheck = nil, -- function(plr) return true/false end
 }
 
 --===================== 存档 =====================
@@ -85,7 +122,9 @@ local function newInst(class, props, parent)
 	for k, v in pairs(props or {}) do
 		inst[k] = v
 	end
-	if parent then inst.Parent = parent end
+	if parent then
+		inst.Parent = parent
+	end
 	return inst
 end
 
@@ -116,6 +155,25 @@ local function pad(inst, all, tb)
 	return p
 end
 
+local function newRaycastParams()
+	local p = RaycastParams.new()
+	local ok = pcall(function()
+		p.FilterType = Enum.RaycastFilterType.Exclude
+	end)
+	if not ok then
+		pcall(function()
+			p.FilterType = Enum.RaycastFilterType.Blacklist
+		end)
+	end
+	p.IgnoreWater = true
+	return p
+end
+
+--===================== 前置变量 =====================
+local itemLabel   = nil
+local heldIdCache = nil
+local heldIdTimer = 0
+
 --===================== 队友 / 敌人判定 =====================
 local function isAlly(plr)
 	if plr == LP then return true end
@@ -136,12 +194,12 @@ local function isVisible(targetChar, part)
 	local c = cam()
 	if not c or not part then return false end
 	local origin = c.CFrame.Position
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
+	local params = newRaycastParams()
 	local filter = { targetChar }
-	if LP.Character then table.insert(filter, LP.Character) end
+	if LP.Character then
+		table.insert(filter, LP.Character)
+	end
 	params.FilterDescendantsInstances = filter
-	params.IgnoreWater = true
 	local hit = Workspace:Raycast(origin, part.Position - origin, params)
 	return hit == nil
 end
@@ -182,21 +240,6 @@ local function getHeldToolId(char)
 	return nil
 end
 
-local heldIdCache = nil
-local heldIdTimer = 0
-
-RunService.Heartbeat:Connect(function(dt)
-	heldIdTimer = heldIdTimer + dt
-	if heldIdTimer >= 0.2 then
-		heldIdTimer = 0
-		heldIdCache = getHeldToolId(LP.Character)
-		if itemLabel and itemLabel.Parent then
-			itemLabel.Text = heldIdCache and ("当前手持：" .. heldIdCache) or "当前手持：无"
-			itemLabel.TextColor3 = heldIdCache and C.text or C.sub
-		end
-	end
-end)
-
 --===================== 玩家追踪 =====================
 local Track = {}
 local AdornHolder = newInst("Folder", { Name = "MeowAdorn" }, PG)
@@ -215,6 +258,8 @@ local function clearBoxes(t)
 		b:Destroy()
 	end
 	t.boxes = {}
+	t.hitbox = nil
+	t.dmgbox = nil
 end
 
 local function clearPlayer(plr)
@@ -247,7 +292,6 @@ local function onCharacter(plr, char)
 	hl.Parent = char
 	t.highlight = hl
 
-	-- 碰撞箱
 	local hrp = char:FindFirstChild("HumanoidRootPart")
 	if hrp then
 		local b = Instance.new("BoxHandleAdornment")
@@ -263,9 +307,7 @@ local function onCharacter(plr, char)
 		t.hitbox = b
 	end
 
-	-- 伤害箱
-	local dmgParts = { "Head", "UpperTorso", "LowerTorso", "Torso" }
-	for _, name in ipairs(dmgParts) do
+	for _, name in ipairs({ "Head", "UpperTorso", "LowerTorso", "Torso" }) do
 		local part = char:FindFirstChild(name)
 		if part and part:IsA("BasePart") then
 			local b = Instance.new("BoxHandleAdornment")
@@ -278,7 +320,9 @@ local function onCharacter(plr, char)
 			b.ZIndex = 5
 			b.Parent = AdornHolder
 			table.insert(t.boxes, b)
-			t.dmgbox = b
+			if not t.dmgbox then
+				t.dmgbox = b
+			end
 		end
 	end
 end
@@ -307,156 +351,57 @@ end
 Players.PlayerAdded:Connect(hookPlayer)
 Players.PlayerRemoving:Connect(clearPlayer)
 
---===================== 预判点 UI =====================
+--===================== 窗口尺寸 =====================
+local vp = (cam() and cam().ViewportSize) or Vector2.new(1280, 720)
+local WIN_W = math.clamp(math.floor(vp.X - 80), 340, 520)
+local WIN_H = math.clamp(math.floor(vp.Y - 120), 260, 360)
+
+--===================== 预判点覆盖层 =====================
 local Overlay = newInst("Frame", {
 	Name = "MeowOverlay",
 	Size = UDim2.fromScale(1, 1),
 	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
-}, PG)
+	ZIndex = 5,
+}, Screen)
 
---===================== 主循环：透视 / 碰撞箱 / 预判 =====================
-local espAcc = 0
-
-RunService.Heartbeat:Connect(function(dt)
-	espAcc = espAcc + dt
-	if espAcc < 0.06 then return end
-	espAcc = 0
-
-	local c = cam()
-	if not c then return end
-
-	for plr, t in pairs(Track) do
-		local char = t.char
-		local hrp = char and char:FindFirstChild("HumanoidRootPart")
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-
-		-- 描边
-		if t.highlight then
-			if not Config.ESP or not char or not hum or hum.Health <= 0 then
-				t.highlight.Enabled = false
-			else
-				local ally = isAlly(plr)
-				if ally and not Config.ESPAlly then
-					t.highlight.Enabled = false
-				else
-					t.highlight.Enabled = true
-					local visible = hrp and isVisible(char, hrp) or false
-					if ally then
-						-- 队友：出墙白，墙后灰
-						t.highlight.FillColor   = visible and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(150, 150, 155)
-						t.highlight.OutlineColor = visible and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(110, 110, 115)
-					else
-						-- 敌人：出墙红，墙后绿
-						t.highlight.FillColor   = visible and Color3.fromRGB(255, 69, 58) or Color3.fromRGB(48, 209, 88)
-						t.highlight.OutlineColor = visible and Color3.fromRGB(255, 69, 58) or Color3.fromRGB(48, 209, 88)
-					end
-				end
-			end
-		end
-
-		-- 碰撞箱显隐
-		if t.hitbox then
-			t.hitbox.Parent = (Config.Hitbox and char and hum and hum.Health > 0) and AdornHolder or nil
-			if t.hitbox.Parent then
-				local hrp2 = char and char:FindFirstChild("HumanoidRootPart")
-				if hrp2 then t.hitbox.Size = hrp2.Size end
-			end
-		end
-
-		-- 伤害箱显隐
-		for _, b in ipairs(t.boxes) do
-			if string.sub(b.Name, 1, 4) == "Dmg_" then
-				b.Parent = (Config.DamageBox and char and hum and hum.Health > 0) and AdornHolder or nil
-			end
-		end
-
-		-- 预判
-		if Config.Predict and hrp and hum and hum.Health > 0 then
-			local ally = isAlly(plr)
-			local show = (not ally) or Config.PredictAlly
-			local v = hrp.AssemblyLinearVelocity
-			local hv = Vector3.new(v.X, 0, v.Z)
-
-			if show and hv.Magnitude > 2 then
-				local p = hrp.Position + hv * Config.PredictTime
-				local sp, onScreen = c:WorldToViewportPoint(p)
-				if onScreen then
-					if not t.dot then
-						t.dot = newInst("Frame", {
-							Name = "PredDot",
-							Size = UDim2.fromOffset(10, 10),
-							BackgroundColor3 = ally and Color3.fromRGB(0, 255, 200) or Color3.fromRGB(255, 170, 0),
-							BackgroundTransparency = 0.1,
-							BorderSizePixel = 0,
-						}, Overlay)
-						corner(t.dot, 5)
-						stroke(t.dot, Color3.fromRGB(0, 0, 0), 1, 0.6)
-						t.dotText = newInst("TextLabel", {
-							Name = "PredText",
-							BackgroundTransparency = 1,
-							Size = UDim2.fromOffset(90, 14),
-							Font = Enum.Font.GothamBold,
-							TextSize = 11,
-							TextColor3 = Color3.fromRGB(255, 255, 255),
-							TextStrokeTransparency = 0.4,
-							Text = "",
-						}, Overlay)
-					end
-					t.dot.Visible = true
-					t.dotText.Visible = true
-					t.dot.Position = UDim2.fromOffset(sp.X - 5, sp.Y - 5)
-					t.dotText.Position = UDim2.fromOffset(sp.X + 8, sp.Y - 7)
-					t.dotText.Text = string.format("%.0f", hv.Magnitude)
-				else
-					if t.dot then t.dot.Visible = false end
-					if t.dotText then t.dotText.Visible = false end
-				end
-			else
-				if t.dot then t.dot.Visible = false end
-				if t.dotText then t.dotText.Visible = false end
-			end
-		else
-			if t.dot then t.dot.Visible = false end
-			if t.dotText then t.dotText.Visible = false end
-		end
-	end
-end)
-
---===================== GUI =====================
+--===================== 主窗口 =====================
 local Main = newInst("Frame", {
 	Name = "MeowMain",
-	Size = UDim2.fromOffset(520, 360),
-	Position = UDim2.fromOffset(120, 120),
+	Size = UDim2.fromOffset(WIN_W, WIN_H),
+	Position = UDim2.new(0.5, -math.floor(WIN_W / 2), 0.5, -math.floor(WIN_H / 2)),
 	BackgroundColor3 = C.bg,
 	BorderSizePixel = 0,
 	ClipsDescendants = true,
-}, PG)
+	ZIndex = 10,
+}, Screen)
 corner(Main, 14)
 stroke(Main, C.line, 1, 0.2)
 
--- 标题栏
+--===================== 标题栏 =====================
 local TitleBar = newInst("Frame", {
 	Name = "TitleBar",
 	Size = UDim2.new(1, 0, 0, 44),
 	BackgroundColor3 = C.side,
 	BorderSizePixel = 0,
+	ZIndex = 11,
 }, Main)
 
-local function dotBtn(x, color, tip)
+local function dotBtn(x, color)
 	local b = newInst("Frame", {
 		Size = UDim2.fromOffset(12, 12),
 		Position = UDim2.fromOffset(x, 16),
 		BackgroundColor3 = color,
 		BorderSizePixel = 0,
+		ZIndex = 12,
 	}, TitleBar)
 	corner(b, 6)
-	local btn = newInst("TextButton", {
+	return newInst("TextButton", {
 		Size = UDim2.fromScale(1, 1),
 		BackgroundTransparency = 1,
 		Text = "",
+		ZIndex = 13,
 	}, b)
-	return btn
 end
 
 local closeBtn    = dotBtn(16, C.red)
@@ -464,58 +409,61 @@ local collapseBtn = dotBtn(34, C.yellow)
 local powerBtn    = dotBtn(52, C.green)
 
 newInst("TextLabel", {
-	Size = UDim2.new(1, -80, 1, 0),
-	Position = UDim2.fromOffset(76, 0),
+	Size = UDim2.new(1, -90, 1, 0),
+	Position = UDim2.fromOffset(78, 0),
 	BackgroundTransparency = 1,
 	Font = Enum.Font.GothamBold,
 	TextSize = 14,
 	TextColor3 = C.text,
 	TextXAlignment = Enum.TextXAlignment.Left,
 	Text = "猫猫助手  ·  RightShift 展开",
+	ZIndex = 12,
 }, TitleBar)
 
--- 主体
+--===================== 主体 =====================
 local Body = newInst("Frame", {
 	Name = "Body",
 	Size = UDim2.new(1, 0, 1, -44),
 	Position = UDim2.fromOffset(0, 44),
 	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
+	ZIndex = 11,
 }, Main)
 
--- 侧边栏
 local Sidebar = newInst("Frame", {
 	Name = "Sidebar",
-	Size = UDim2.fromOffset(132, 1),
-	Size2 = nil,
+	Size = UDim2.new(0, 132, 1, -26),
 	BackgroundColor3 = C.side,
 	BorderSizePixel = 0,
+	ZIndex = 11,
 }, Body)
-Sidebar.Size = UDim2.new(0, 132, 1, -26)
-local sideLayout = newInst("UIListLayout", {
+
+newInst("UIListLayout", {
 	Padding = UDim.new(0, 4),
 	SortOrder = Enum.SortOrder.LayoutOrder,
 }, Sidebar)
+
 pad(Sidebar, 6, 8)
 
--- 内容区
 local Content = newInst("Frame", {
 	Name = "Content",
 	Size = UDim2.new(1, -132, 1, -26),
 	Position = UDim2.fromOffset(132, 0),
 	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
+	ZIndex = 11,
 }, Body)
 
--- 状态栏
 local StatusBar = newInst("Frame", {
 	Name = "StatusBar",
 	Size = UDim2.new(1, 0, 0, 26),
 	Position = UDim2.new(0, 0, 1, -26),
 	BackgroundColor3 = C.side,
 	BorderSizePixel = 0,
+	ZIndex = 11,
 }, Body)
-newInst("TextLabel", {
+
+local statusLabel = newInst("TextLabel", {
 	Size = UDim2.new(1, -24, 1, 0),
 	Position = UDim2.fromOffset(12, 0),
 	BackgroundTransparency = 1,
@@ -524,14 +472,16 @@ newInst("TextLabel", {
 	TextColor3 = C.sub,
 	TextXAlignment = Enum.TextXAlignment.Left,
 	Text = "状态：就绪",
+	ZIndex = 12,
 }, StatusBar)
-local statusLabel = StatusBar:GetChildren()[1]
 
 local function setStatus(txt)
-	if statusLabel then statusLabel.Text = "状态：" .. txt end
+	if statusLabel then
+		statusLabel.Text = "状态：" .. txt
+	end
 end
 
---===================== 组件 =====================
+--===================== 组件：开关 =====================
 local function makeToggle(parent, text, get, set, order)
 	local row = newInst("Frame", {
 		Size = UDim2.new(1, 0, 0, 38),
@@ -539,10 +489,11 @@ local function makeToggle(parent, text, get, set, order)
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		LayoutOrder = order or 1,
+		ZIndex = 12,
 	}, parent)
 	corner(row, 10)
 
-	local lbl = newInst("TextLabel", {
+	newInst("TextLabel", {
 		Size = UDim2.new(1, -70, 1, 0),
 		Position = UDim2.fromOffset(12, 0),
 		BackgroundTransparency = 1,
@@ -551,6 +502,7 @@ local function makeToggle(parent, text, get, set, order)
 		TextColor3 = C.text,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Text = text,
+		ZIndex = 13,
 	}, row)
 
 	local track = newInst("Frame", {
@@ -558,6 +510,7 @@ local function makeToggle(parent, text, get, set, order)
 		Position = UDim2.new(1, -56, 0.5, -13),
 		BackgroundColor3 = C.deep,
 		BorderSizePixel = 0,
+		ZIndex = 13,
 	}, row)
 	corner(track, 13)
 
@@ -566,6 +519,7 @@ local function makeToggle(parent, text, get, set, order)
 		Position = UDim2.fromOffset(2, 2),
 		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
 		BorderSizePixel = 0,
+		ZIndex = 14,
 	}, track)
 	corner(knob, 11)
 
@@ -573,6 +527,7 @@ local function makeToggle(parent, text, get, set, order)
 		Size = UDim2.fromScale(1, 1),
 		BackgroundTransparency = 1,
 		Text = "",
+		ZIndex = 15,
 	}, row)
 
 	local state = get()
@@ -608,14 +563,16 @@ local function makeToggle(parent, text, get, set, order)
 	return row
 end
 
+--===================== 组件：页面 =====================
 local function makePage()
 	local p = newInst("Frame", {
 		Size = UDim2.fromScale(1, 1),
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		Visible = false,
+		ZIndex = 11,
 	}, Content)
-	local l = newInst("UIListLayout", {
+	newInst("UIListLayout", {
 		Padding = UDim.new(0, 6),
 		SortOrder = Enum.SortOrder.LayoutOrder,
 	}, p)
@@ -623,22 +580,23 @@ local function makePage()
 	return p
 end
 
---===================== 页面 =====================
--- 1 描边透视
+local function pageTitle(parent, text, order)
+	return newInst("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 20),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		TextColor3 = C.sub,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Text = text,
+		LayoutOrder = order or 0,
+		ZIndex = 12,
+	}, parent)
+end
+
+--===================== 页面 1：描边透视 =====================
 local pageESP = makePage()
-local tabESP  = 1
-
-newInst("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 20),
-	BackgroundTransparency = 1,
-	Font = Enum.Font.GothamBold,
-	TextSize = 12,
-	TextColor3 = C.sub,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	Text = "描边透视",
-	LayoutOrder = 0,
-}, pageESP)
-
+pageTitle(pageESP, "描边透视", 0)
 makeToggle(pageESP, "启用描边透视", function() return Config.ESP end, function(v) Config.ESP = v end, 1)
 makeToggle(pageESP, "同时描边队友", function() return Config.ESPAlly end, function(v) Config.ESPAlly = v end, 2)
 
@@ -652,23 +610,12 @@ newInst("TextLabel", {
 	TextWrapped = true,
 	Text = "敌人 · 墙后绿色 / 出墙红色\n队友 · 墙后灰色 / 出墙白色",
 	LayoutOrder = 3,
+	ZIndex = 12,
 }, pageESP)
 
--- 2 碰撞箱
+--===================== 页面 2：碰撞箱 =====================
 local pageBox = makePage()
-mpage = nil
-
-newInst("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 20),
-	BackgroundTransparency = 1,
-	Font = Enum.Font.GothamBold,
-	TextSize = 12,
-	TextColor3 = C.sub,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	Text = "碰撞箱",
-	LayoutOrder = 0,
-}, pageBox)
-
+pageTitle(pageBox, "碰撞箱", 0)
 makeToggle(pageBox, "受击碰撞箱显示", function() return Config.Hitbox end, function(v) Config.Hitbox = v end, 1)
 makeToggle(pageBox, "伤害箱显示", function() return Config.DamageBox end, function(v) Config.DamageBox = v end, 2)
 
@@ -682,27 +629,19 @@ newInst("TextLabel", {
 	TextWrapped = true,
 	Text = "橙色 = 受击判定主体\n红色 = 伤害部位（头 / 躯干）",
 	LayoutOrder = 3,
+	ZIndex = 12,
 }, pageBox)
 
--- 3 物品
+--===================== 页面 3：物品 =====================
 local pageItem = makePage()
-
-newInst("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 20),
-	BackgroundTransparency = 1,
-	Font = Enum.Font.GothamBold,
-	TextSize = 12,
-	TextColor3 = C.sub,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	Text = "物品识别",
-	LayoutOrder = 0,
-}, pageItem)
+pageTitle(pageItem, "物品识别", 0)
 
 local curCard = newInst("Frame", {
 	Size = UDim2.new(1, 0, 0, 44),
 	BackgroundColor3 = C.card,
 	BorderSizePixel = 0,
 	LayoutOrder = 1,
+	ZIndex = 12,
 }, pageItem)
 corner(curCard, 10)
 
@@ -715,6 +654,7 @@ itemLabel = newInst("TextLabel", {
 	TextColor3 = C.sub,
 	TextXAlignment = Enum.TextXAlignment.Left,
 	Text = "当前手持：无",
+	ZIndex = 13,
 }, curCard)
 
 local recordBtn = newInst("TextButton", {
@@ -727,6 +667,7 @@ local recordBtn = newInst("TextButton", {
 	TextColor3 = Color3.fromRGB(255, 255, 255),
 	Text = "记录",
 	AutoButtonColor = true,
+	ZIndex = 13,
 }, curCard)
 corner(recordBtn, 8)
 
@@ -734,6 +675,7 @@ local addRow = newInst("Frame", {
 	Size = UDim2.new(1, 0, 0, 34),
 	BackgroundTransparency = 1,
 	LayoutOrder = 2,
+	ZIndex = 12,
 }, pageItem)
 
 local idInput = newInst("TextBox", {
@@ -748,11 +690,10 @@ local idInput = newInst("TextBox", {
 	TextXAlignment = Enum.TextXAlignment.Left,
 	Text = "",
 	ClearTextOnFocus = false,
+	ZIndex = 12,
 }, addRow)
 corner(idInput, 8)
 pad(idInput, 10, 0)
-idInput.TextXAlignment = Enum.TextXAlignment.Left
--- UIPadding 对 TextBox 文本缩进有效
 
 local addBtn = newInst("TextButton", {
 	Size = UDim2.fromOffset(70, 34),
@@ -763,6 +704,7 @@ local addBtn = newInst("TextButton", {
 	TextSize = 12,
 	TextColor3 = C.text,
 	Text = "添加",
+	ZIndex = 12,
 }, addRow)
 corner(addBtn, 8)
 
@@ -775,9 +717,10 @@ local idList = newInst("ScrollingFrame", {
 	ScrollBarImageColor3 = C.deep,
 	CanvasSize = UDim2.fromOffset(0, 0),
 	LayoutOrder = 3,
+	ZIndex = 12,
 }, pageItem)
 
-local listLayout = newInst("UIListLayout", {
+newInst("UIListLayout", {
 	Padding = UDim.new(0, 4),
 	SortOrder = Enum.SortOrder.LayoutOrder,
 }, idList)
@@ -788,6 +731,7 @@ local function refreshIdList()
 			obj:Destroy()
 		end
 	end
+
 	local i = 0
 	for id in pairs(Config.SavedIds) do
 		i = i + 1
@@ -796,6 +740,7 @@ local function refreshIdList()
 			BackgroundColor3 = C.card,
 			BorderSizePixel = 0,
 			LayoutOrder = i,
+			ZIndex = 13,
 		}, idList)
 		corner(row, 8)
 
@@ -808,6 +753,7 @@ local function refreshIdList()
 			TextColor3 = C.text,
 			TextXAlignment = Enum.TextXAlignment.Left,
 			Text = tostring(id),
+			ZIndex = 14,
 		}, row)
 
 		local del = newInst("TextButton", {
@@ -819,6 +765,7 @@ local function refreshIdList()
 			TextSize = 14,
 			TextColor3 = C.red,
 			Text = "✕",
+			ZIndex = 15,
 		}, row)
 		corner(del, 8)
 
@@ -829,6 +776,7 @@ local function refreshIdList()
 			setStatus("已删除 " .. tostring(id))
 		end)
 	end
+
 	idList.CanvasSize = UDim2.fromOffset(0, math.max(i * 36, 1))
 end
 
@@ -856,20 +804,9 @@ end)
 
 refreshIdList()
 
--- 4 预判
+--===================== 页面 4：预判 =====================
 local pagePred = makePage()
-
-newInst("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 20),
-	BackgroundTransparency = 1,
-	Font = Enum.Font.GothamBold,
-	TextSize = 12,
-	TextColor3 = C.sub,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	Text = "移动预判",
-	LayoutOrder = 0,
-}, pagePred)
-
+pageTitle(pagePred, "移动预判", 0)
 makeToggle(pagePred, "启用移动预判", function() return Config.Predict end, function(v) Config.Predict = v end, 1)
 makeToggle(pagePred, "预判时包含队友", function() return Config.PredictAlly end, function(v) Config.PredictAlly = v end, 2)
 
@@ -878,6 +815,7 @@ local timeRow = newInst("Frame", {
 	BackgroundColor3 = C.card,
 	BorderSizePixel = 0,
 	LayoutOrder = 3,
+	ZIndex = 12,
 }, pagePred)
 corner(timeRow, 10)
 
@@ -890,6 +828,7 @@ local timeLabel = newInst("TextLabel", {
 	TextColor3 = C.text,
 	TextXAlignment = Enum.TextXAlignment.Left,
 	Text = string.format("预测时间 %.2fs", Config.PredictTime),
+	ZIndex = 13,
 }, timeRow)
 
 local function stepBtn(text, x, delta)
@@ -902,6 +841,7 @@ local function stepBtn(text, x, delta)
 		TextSize = 15,
 		TextColor3 = C.text,
 		Text = text,
+		ZIndex = 13,
 	}, timeRow)
 	corner(b, 8)
 	b.MouseButton1Click:Connect(function()
@@ -922,22 +862,12 @@ newInst("TextLabel", {
 	TextWrapped = true,
 	Text = "橙色点 = 敌人下一步位置（旁附速度 m/s）\n青绿点 = 队友下一步位置",
 	LayoutOrder = 4,
+	ZIndex = 12,
 }, pagePred)
 
--- 5 设置
+--===================== 页面 5：设置 =====================
 local pageSet = makePage()
-
-newInst("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 20),
-	BackgroundTransparency = 1,
-	Font = Enum.Font.GothamBold,
-	TextSize = 12,
-	TextColor3 = C.sub,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	Text = "锁定与视野",
-	LayoutOrder = 0,
-}, pageSet)
-
+pageTitle(pageSet, "锁定与视野", 0)
 makeToggle(pageSet, "右键自动锁定视角", function() return Config.LockOn end, function(v) Config.LockOn = v end, 1)
 makeToggle(pageSet, "锁定后自动按 F", function() return Config.AutoF end, function(v) Config.AutoF = v end, 2)
 makeToggle(pageSet, "持记录物品时视距 85", function() return Config.FOVEnable end, function(v) Config.FOVEnable = v end, 3)
@@ -952,9 +882,10 @@ newInst("TextLabel", {
 	TextWrapped = true,
 	Text = "手持已记录的物品 ID 时，自动把视距调成 85；\n按住鼠标右键可自动把视角锁定到最近的敌人，\n并自动发送一次 F 键。",
 	LayoutOrder = 4,
+	ZIndex = 12,
 }, pageSet)
 
---===================== 标签切换 =====================
+--===================== 标签 =====================
 local pages = {
 	{ name = "描边透视", frame = pageESP },
 	{ name = "碰撞箱", frame = pageBox },
@@ -970,9 +901,14 @@ local function selectTab(idx)
 		t.frame.Visible = (i == idx)
 		local b = tabButtons[i]
 		if b then
-			b.btn.BackgroundTransparency = (i == idx) and 0 or 1
-			b.btn.BackgroundColor3 = C.card
-			b.lbl.TextColor3 = (i == idx) and C.text or C.sub
+			if i == idx then
+				b.btn.BackgroundTransparency = 0
+				b.btn.BackgroundColor3 = C.card
+				b.lbl.TextColor3 = C.text
+			else
+				b.btn.BackgroundTransparency = 1
+				b.lbl.TextColor3 = C.sub
+			end
 		end
 	end
 end
@@ -986,6 +922,7 @@ for i, t in ipairs(pages) do
 		AutoButtonColor = false,
 		LayoutOrder = i,
 		Text = "",
+		ZIndex = 12,
 	}, Sidebar)
 	corner(btn, 9)
 
@@ -997,8 +934,8 @@ for i, t in ipairs(pages) do
 		TextColor3 = C.sub,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Text = t.name,
+		ZIndex = 13,
 	}, btn)
-	pad(lbl, 0, 0)
 	local lp = Instance.new("UIPadding")
 	lp.PaddingLeft = UDim.new(0, 12)
 	lp.Parent = lbl
@@ -1014,10 +951,13 @@ selectTab(1)
 
 --===================== 拖拽 =====================
 do
-	local dragging, dragStart, startPos = false, nil, nil
+	local dragging = false
+	local dragStart = nil
+	local startPos = nil
 
 	TitleBar.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = true
 			dragStart = input.Position
 			startPos = Main.Position
@@ -1025,7 +965,8 @@ do
 	end)
 
 	UserInputService.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
 			local delta = input.Position - dragStart
 			Main.Position = UDim2.new(
 				startPos.X.Scale, startPos.X.Offset + delta.X,
@@ -1035,7 +976,8 @@ do
 	end)
 
 	UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = false
 		end
 	end)
@@ -1047,7 +989,7 @@ local collapsed = false
 local function setCollapsed(state)
 	collapsed = state
 	TweenService:Create(Main, TweenInfo.new(0.2, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
-		Size = collapsed and UDim2.fromOffset(520, 44) or UDim2.fromOffset(520, 360),
+		Size = collapsed and UDim2.fromOffset(WIN_W, 44) or UDim2.fromOffset(WIN_W, WIN_H),
 	}):Play()
 	Body.Visible = not collapsed
 end
@@ -1069,7 +1011,161 @@ powerBtn.MouseButton1Click:Connect(function()
 	Config.DamageBox = not allOff
 	Config.Predict = not allOff
 	setStatus(allOff and "全部功能已关闭" or "全部功能已开启")
-	selectTab(1)
+end)
+
+--===================== 手持 ID 轮询 =====================
+RunService.Heartbeat:Connect(function(dt)
+	heldIdTimer = heldIdTimer + dt
+	if heldIdTimer < 0.2 then return end
+	heldIdTimer = 0
+
+	heldIdCache = getHeldToolId(LP.Character)
+
+	if itemLabel and itemLabel.Parent then
+		if heldIdCache then
+			local saved = Config.SavedIds[heldIdCache] == true
+			itemLabel.Text = "当前手持：" .. heldIdCache .. (saved and "  ✔已记录" or "")
+			itemLabel.TextColor3 = saved and C.green or C.text
+		else
+			itemLabel.Text = "当前手持：无"
+			itemLabel.TextColor3 = C.sub
+		end
+	end
+end)
+
+--===================== 透视 / 碰撞箱 / 预判 主循环 =====================
+local espAcc = 0
+
+RunService.Heartbeat:Connect(function(dt)
+	espAcc = espAcc + dt
+	if espAcc < 0.06 then return end
+	espAcc = 0
+
+	local c = cam()
+	if not c then return end
+
+	for plr, t in pairs(Track) do
+		local char = t.char
+		if char and char.Parent then
+			local hrp = char:FindFirstChild("HumanoidRootPart")
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			local alive = hum ~= nil and hum.Health > 0
+
+			-- 描边
+			if t.highlight then
+				if not Config.ESP or not alive then
+					t.highlight.Enabled = false
+				else
+					local ally = isAlly(plr)
+					if ally and not Config.ESPAlly then
+						t.highlight.Enabled = false
+					else
+						t.highlight.Enabled = true
+						local visible = hrp and isVisible(char, hrp) or false
+						if ally then
+							t.highlight.FillColor = visible
+								and Color3.fromRGB(255, 255, 255)
+								or Color3.fromRGB(150, 150, 155)
+							t.highlight.OutlineColor = visible
+								and Color3.fromRGB(255, 255, 255)
+								or Color3.fromRGB(110, 110, 115)
+						else
+							t.highlight.FillColor = visible
+								and Color3.fromRGB(255, 69, 58)
+								or Color3.fromRGB(48, 209, 88)
+							t.highlight.OutlineColor = t.highlight.FillColor
+						end
+					end
+				end
+			end
+
+			-- 受击碰撞箱
+			if t.hitbox then
+				if Config.Hitbox and alive then
+					t.hitbox.Parent = AdornHolder
+					if hrp then
+						t.hitbox.Size = hrp.Size
+					end
+				else
+					t.hitbox.Parent = nil
+				end
+			end
+
+			-- 伤害箱
+			for _, b in ipairs(t.boxes) do
+				if string.sub(b.Name, 1, 4) == "Dmg_" then
+					if Config.DamageBox and alive then
+						b.Parent = AdornHolder
+					else
+						b.Parent = nil
+					end
+				end
+			end
+
+			-- 预判点
+			local needDot = false
+			if Config.Predict and alive and hrp then
+				local ally = isAlly(plr)
+				needDot = (not ally) or Config.PredictAlly
+			end
+
+			if needDot then
+				local v = hrp.AssemblyLinearVelocity
+				local hv = Vector3.new(v.X, 0, v.Z)
+
+				if hv.Magnitude > 2 then
+					local p = hrp.Position + hv * Config.PredictTime
+					local sp, onScreen = c:WorldToViewportPoint(p)
+					local ally = isAlly(plr)
+
+					if onScreen then
+						if not t.dot then
+							t.dot = newInst("Frame", {
+								Name = "PredDot",
+								Size = UDim2.fromOffset(10, 10),
+								BackgroundColor3 = Color3.fromRGB(255, 170, 0),
+								BackgroundTransparency = 0.1,
+								BorderSizePixel = 0,
+								ZIndex = 6,
+							}, Overlay)
+							corner(t.dot, 5)
+							stroke(t.dot, Color3.fromRGB(0, 0, 0), 1, 0.6)
+
+							t.dotText = newInst("TextLabel", {
+								Name = "PredText",
+								BackgroundTransparency = 1,
+								Size = UDim2.fromOffset(90, 14),
+								Font = Enum.Font.GothamBold,
+								TextSize = 11,
+								TextColor3 = Color3.fromRGB(255, 255, 255),
+								TextStrokeTransparency = 0.4,
+								Text = "",
+								ZIndex = 6,
+							}, Overlay)
+						end
+
+						t.dot.Visible = true
+						t.dotText.Visible = true
+						t.dot.BackgroundColor3 = ally
+							and Color3.fromRGB(0, 255, 200)
+							or Color3.fromRGB(255, 170, 0)
+						t.dot.Position = UDim2.fromOffset(sp.X - 5, sp.Y - 5)
+						t.dotText.Position = UDim2.fromOffset(sp.X + 8, sp.Y - 7)
+						t.dotText.Text = string.format("%.0f", hv.Magnitude)
+					else
+						if t.dot then t.dot.Visible = false end
+						if t.dotText then t.dotText.Visible = false end
+					end
+				else
+					if t.dot then t.dot.Visible = false end
+					if t.dotText then t.dotText.Visible = false end
+				end
+			else
+				if t.dot then t.dot.Visible = false end
+				if t.dotText then t.dotText.Visible = false end
+			end
+		end
+	end
 end)
 
 --===================== FOV =====================
@@ -1078,7 +1174,10 @@ local originalFOV = nil
 RunService.Heartbeat:Connect(function()
 	local c = cam()
 	if not c then return end
-	local should = Config.FOVEnable and heldIdCache ~= nil and Config.SavedIds[heldIdCache] == true
+
+	local should = Config.FOVEnable
+		and heldIdCache ~= nil
+		and Config.SavedIds[heldIdCache] == true
 
 	if should then
 		if not originalFOV then
@@ -1102,22 +1201,20 @@ local function findLockTarget()
 	local best, bestScore = nil, math.huge
 
 	for plr, t in pairs(Track) do
-		if plr ~= LP and t.char then
+		if plr ~= LP and t.char and t.char.Parent then
 			local hum = t.char:FindFirstChildOfClass("Humanoid")
 			local hrp = t.char:FindFirstChild("HumanoidRootPart")
-			if hum and hum.Health > 0 and hrp then
-				if not isAlly(plr) then
-					local pos = hrp.Position
-					local delta = pos - origin
-					local d = delta.Magnitude
-					if d > 5 and d < 500 then
-						local dot = look:Dot(delta.Unit)
-						if dot > 0.55 then
-							local score = d * (2 - dot)
-							if score < bestScore then
-								bestScore = score
-								best = pos
-							end
+			if hum and hum.Health > 0 and hrp and not isAlly(plr) then
+				local pos = hrp.Position
+				local delta = pos - origin
+				local d = delta.Magnitude
+				if d > 5 and d < 500 then
+					local dot = look:Dot(delta.Unit)
+					if dot > 0.55 then
+						local score = d * (2 - dot)
+						if score < bestScore then
+							bestScore = score
+							best = pos
 						end
 					end
 				end
@@ -1162,7 +1259,7 @@ local function canLock()
 	return true
 end
 
-UserInputService.InputBegan:Connect(function(input, gpe)
+UserInputService.InputBegan:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then
 		if canLock() then
 			local target = findLockTarget()
@@ -1210,3 +1307,4 @@ end)
 
 --===================== 收尾 =====================
 setStatus("就绪 · RightShift 展开")
+print("[猫猫] 加载完成喵")
